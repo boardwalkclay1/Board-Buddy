@@ -1,127 +1,348 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Board Buddy</title>
-  <link rel="stylesheet" href="style.css">
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+<title>Board Buddy</title>
+
+<link rel="stylesheet" href="style.css">
+
+<link rel="manifest" href="manifest.json">
+
+<meta name="theme-color" content="#111111">
 </head>
+
 <body>
 
 <div class="wrap">
 
-  <!-- HEADER -->
-  <header class="header">
-    <div class="logo">Board Buddy</div>
-    <div class="object-name" id="objectName">My Board</div>
-  </header>
+    <!-- HEADER -->
 
-  <!-- DISTANCE / TIER SECTION -->
-  <section class="tier-section">
-    <div id="tierLabel" class="tier-label">Connecting…</div>
+    <header class="header">
 
-    <div class="tier-bar">
-      <div id="tier1" class="tier-dot"></div>
-      <div id="tier2" class="tier-dot"></div>
-      <div id="tier3" class="tier-dot"></div>
-      <div id="tier4" class="tier-dot"></div>
-    </div>
+        <div class="logo">
+            Board Buddy
+        </div>
 
-    <div class="rssi-readout">
-      Distance: <span id="distanceValue">—</span> ft
-    </div>
-  </section>
+        <div class="object-name" id="objectName">
+            My Board
+        </div>
 
-  <!-- PRESENCE SECTION -->
-  <section class="presence-section">
-    <div class="presence-row">
-      <span>Presence:</span>
-      <span id="presenceStatus">No one nearby</span>
-    </div>
+    </header>
 
-    <div class="presence-row">
-      <span>People:</span>
-      <span id="presenceCount">0</span>
-    </div>
+    <!-- STATUS -->
 
-    <div class="presence-row">
-      <span>Distance:</span>
-      <span id="presenceDistance">— ft</span>
-    </div>
+    <section class="status-hero">
 
-    <div class="presence-row">
-      <span>Presence radius</span>
-      <input id="presenceRange" type="range" min="3" max="20" step="1">
-      <span id="presenceRangeVal">10 ft</span>
-    </div>
+        <div id="boardState" class="state-pill">
+            Connecting...
+        </div>
 
-    <div class="presence-row">
-      <span>Presence mode</span>
-      <select id="presenceMode">
-        <option value="any">Alert on any person</option>
-        <option value="twoPlus" selected>Ignore 1, alert on 2+</option>
-      </select>
-    </div>
-  </section>
+        <div class="signal-container">
 
-  <!-- OBJECT NAME + DISTANCE TIERS -->
-  <section class="controls">
+            <div class="signal-box">
 
-    <div class="control-block">
-      <label>Object name</label>
-      <div class="row">
-        <input id="nameInput" type="text" placeholder="My Board">
-        <button id="saveName">Save</button>
-      </div>
-    </div>
+                <label>Signal</label>
 
-    <div class="control-block">
-      <label>Distance tiers (feet)</label>
+                <div id="rssiDisplay">
+                    --
+                </div>
 
-      <div class="slider-row">
-        <span>Close / Around</span>
-        <input id="thClose" type="range" min="1" max="20" step="1">
-        <span id="thCloseVal"></span>
-      </div>
+                <small>dBm</small>
 
-      <div class="slider-row">
-        <span>Around / Getting far</span>
-        <input id="thAround" type="range" min="5" max="40" step="1">
-        <span id="thAroundVal"></span>
-      </div>
+            </div>
 
-      <div class="slider-row">
-        <span>Getting far / Too far</span>
-        <input id="thFar" type="range" min="10" max="60" step="1">
-        <span id="thFarVal"></span>
-      </div>
+            <div class="signal-box">
 
-      <div class="slider-row">
-        <span>Too far / Out of range</span>
-        <input id="thTooFar" type="range" min="20" max="100" step="1">
-        <span id="thTooFarVal"></span>
-      </div>
+                <label>Trend</label>
 
-      <button id="saveThresholds">Save thresholds</button>
-    </div>
+                <div id="trendDisplay">
+                    --
+                </div>
 
-  </section>
+            </div>
 
-  <!-- GRAPH -->
-  <section class="graph-section">
-    <label>Distance trend</label>
-    <canvas id="rssiGraph" width="360" height="80"></canvas>
-  </section>
+            <div class="signal-box">
 
-  <!-- VIBRATION -->
-  <section class="status-section">
-    <div class="status-row">
-      <span>Vibration:</span>
-      <span id="vibrationStatus">None</span>
-    </div>
-  </section>
+                <label>Trend Score</label>
+
+                <div id="trendScoreDisplay">
+                    --
+                </div>
+
+            </div>
+
+        </div>
+
+    </section>
+
+    <!-- DISTANCE -->
+
+    <section class="tier-section">
+
+        <div id="tierLabel" class="tier-label">
+            Connecting...
+        </div>
+
+        <div class="tier-bar">
+
+            <div id="tier1" class="tier-dot"></div>
+            <div id="tier2" class="tier-dot"></div>
+            <div id="tier3" class="tier-dot"></div>
+            <div id="tier4" class="tier-dot"></div>
+
+        </div>
+
+        <div class="rssi-readout">
+
+            Estimated Distance:
+            <span id="distanceValue">--</span>
+            ft
+
+        </div>
+
+    </section>
+
+    <!-- PRESENCE -->
+
+    <section class="presence-section">
+
+        <h3>Presence Detection</h3>
+
+        <div class="presence-row">
+
+            <span>Presence</span>
+
+            <span id="presenceStatus">
+                No one nearby
+            </span>
+
+        </div>
+
+        <div class="presence-row">
+
+            <span>People</span>
+
+            <span id="presenceCount">
+                0
+            </span>
+
+        </div>
+
+        <div class="presence-row">
+
+            <span>Distance</span>
+
+            <span id="presenceDistance">
+                --
+            </span>
+
+        </div>
+
+        <div class="presence-row">
+
+            <span>Radius</span>
+
+            <input
+                id="presenceRange"
+                type="range"
+                min="3"
+                max="20"
+                step="1">
+
+            <span id="presenceRangeVal">
+                10 ft
+            </span>
+
+        </div>
+
+        <div class="presence-row">
+
+            <span>Mode</span>
+
+            <select id="presenceMode">
+
+                <option value="any">
+                    Alert On Any Person
+                </option>
+
+                <option value="twoPlus" selected>
+                    Alert On 2+
+                </option>
+
+            </select>
+
+        </div>
+
+    </section>
+
+    <!-- SETTINGS -->
+
+    <section class="controls">
+
+        <div class="control-block">
+
+            <label>
+                Board Name
+            </label>
+
+            <div class="row">
+
+                <input
+                    id="nameInput"
+                    type="text"
+                    placeholder="My Board">
+
+                <button id="saveName">
+                    Save
+                </button>
+
+            </div>
+
+        </div>
+
+        <div class="control-block">
+
+            <label>
+                Distance Tiers
+            </label>
+
+            <div class="slider-row">
+
+                <span>
+                    Close
+                </span>
+
+                <input
+                    id="thClose"
+                    type="range"
+                    min="1"
+                    max="20">
+
+                <span id="thCloseVal"></span>
+
+            </div>
+
+            <div class="slider-row">
+
+                <span>
+                    Around
+                </span>
+
+                <input
+                    id="thAround"
+                    type="range"
+                    min="5"
+                    max="40">
+
+                <span id="thAroundVal"></span>
+
+            </div>
+
+            <div class="slider-row">
+
+                <span>
+                    Far
+                </span>
+
+                <input
+                    id="thFar"
+                    type="range"
+                    min="10"
+                    max="60">
+
+                <span id="thFarVal"></span>
+
+            </div>
+
+            <div class="slider-row">
+
+                <span>
+                    Too Far
+                </span>
+
+                <input
+                    id="thTooFar"
+                    type="range"
+                    min="20"
+                    max="100">
+
+                <span id="thTooFarVal"></span>
+
+            </div>
+
+            <button id="saveThresholds">
+
+                Save Thresholds
+
+            </button>
+
+        </div>
+
+    </section>
+
+    <!-- GRAPH -->
+
+    <section class="graph-section">
+
+        <label>
+            Distance Trend
+        </label>
+
+        <canvas
+            id="rssiGraph"
+            width="360"
+            height="100">
+        </canvas>
+
+    </section>
+
+    <!-- ALERTS -->
+
+    <section class="status-section">
+
+        <div class="status-row">
+
+            <span>
+                Notifications
+            </span>
+
+            <span id="notificationStatus">
+                Waiting
+            </span>
+
+        </div>
+
+        <div class="status-row">
+
+            <span>
+                Vibration
+            </span>
+
+            <span id="vibrationStatus">
+                None
+            </span>
+
+        </div>
+
+        <div class="status-row">
+
+            <span>
+                Connection
+            </span>
+
+            <span id="connectionStatus">
+                Connecting
+            </span>
+
+        </div>
+
+    </section>
 
 </div>
 
 <script src="app.js"></script>
+
 </body>
 </html>
