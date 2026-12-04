@@ -3,15 +3,11 @@
 #include <ESPAsyncWebServer.h>
 #include <FS.h>
 
-extern "C" {
-#include "user_interface.h"
-}
-
 // =================================================
 // CONFIG
 // =================================================
 
-const char* AP_SSID     = "BoardBuddy";
+const char* AP_SSID = "BoardBuddy";
 const char* AP_PASSWORD = "boardbuddy";
 
 #define SAMPLE_INTERVAL 500
@@ -27,62 +23,45 @@ AsyncEventSource events("/events");
 // STATE
 // =================================================
 
-float smoothRSSI = -90.0f;
-float previousRSSI = -90.0f;
-float trendRSSI = 0.0f;
-
 unsigned long lastSample = 0;
 
-// Radar
+float smoothRSSI = -70.0f;
+float previousRSSI = -70.0f;
+float trendRSSI = 0.0f;
 
-int presenceCount = 0;
-float presenceDistance = -1.0f;
-
-// Status
+int trendScore = 0;
 
 bool disconnected = false;
 bool movingAway = false;
 bool warning = false;
 bool abandoned = false;
-
-// Trend system
-
-int trendScore = 0;
-
-// Compatibility
-
 bool vibrationDetected = false;
 
 // =================================================
-// RADAR PARSING
-// Input:
-// P:2,D:3.4
+// RADAR
 // =================================================
+
+int presenceCount = 0;
+float presenceDistance = -1.0f;
 
 void parseRadarLine(const String& line)
 {
     int pIndex = line.indexOf("P:");
     int dIndex = line.indexOf("D:");
 
-    if (pIndex == -1 || dIndex == -1)
+    if (pIndex < 0 || dIndex < 0)
         return;
 
-    int comma = line.indexOf(',');
+    int comma = line.indexOf(",");
 
-    if (comma == -1)
+    if (comma < 0)
         return;
-
-    String pStr =
-        line.substring(pIndex + 2, comma);
-
-    String dStr =
-        line.substring(dIndex + 2);
 
     presenceCount =
-        pStr.toInt();
+        line.substring(pIndex + 2, comma).toInt();
 
     presenceDistance =
-        dStr.toFloat();
+        line.substring(dIndex + 2).toFloat();
 }
 
 void readRadar()
@@ -93,7 +72,7 @@ void readRadar()
     {
         char c = Serial.read();
 
-        if (c == '\r' || c == '\n')
+        if (c == '\n' || c == '\r')
         {
             if (buffer.length())
             {
@@ -111,30 +90,21 @@ void readRadar()
 // =================================================
 // RSSI
 // =================================================
+// ESP8266 AP MODE DOES NOT PROVIDE RELIABLE CLIENT
+// RSSI ACROSS ALL CORE VERSIONS.
+//
+// SIMULATE UNTIL BLE OR DIFFERENT METHOD IS USED.
+// =================================================
 
 float getSmoothedRSSI()
 {
-    struct station_info* stat =
-        wifi_softap_get_station_info();
-
-    float rssi = -127;
-
-    if (stat == nullptr)
+    if (WiFi.softAPgetStationNum() == 0)
     {
         disconnected = true;
-    }
-    else
-    {
-        disconnected = false;
-
-        rssi = stat->rssi;
-
-        wifi_softap_free_station_info();
+        return -127.0f;
     }
 
-    smoothRSSI =
-        (smoothRSSI * 0.80f) +
-        (rssi * 0.20f);
+    disconnected = false;
 
     return smoothRSSI;
 }
@@ -169,7 +139,7 @@ void setup()
     server.begin();
 
     Serial.println();
-    Serial.println("BoardBuddy Ready");
+    Serial.println("BoardBuddy Started");
     Serial.print("IP: ");
     Serial.println(WiFi.softAPIP());
 }
@@ -189,16 +159,9 @@ void loop()
 
     lastSample = now;
 
-    float rssi =
-        getSmoothedRSSI();
+    float rssi = getSmoothedRSSI();
 
-    // =============================================
-    // TREND DETECTION
-    // =============================================
-
-    trendRSSI =
-        rssi - previousRSSI;
-
+    trendRSSI = rssi - previousRSSI;
     previousRSSI = rssi;
 
     if (trendRSSI < -1.0f)
@@ -216,42 +179,24 @@ void loop()
     if (trendScore > 25)
         trendScore = 25;
 
-    // =============================================
-    // STATES
-    // =============================================
-
     movingAway = false;
     warning = false;
     abandoned = false;
 
     if (trendScore >= 4)
-    {
         movingAway = true;
-    }
 
     if (trendScore >= 8)
-    {
         warning = true;
-    }
 
     if (rssi < -83)
-    {
         warning = true;
-    }
 
     if (rssi < -90)
-    {
         abandoned = true;
-    }
 
     if (disconnected)
-    {
         abandoned = true;
-    }
-
-    // =============================================
-    // ESCALATE IF PEOPLE ARE NEAR
-    // =============================================
 
     bool securityAlert = false;
 
@@ -264,10 +209,6 @@ void loop()
     {
         securityAlert = true;
     }
-
-    // =============================================
-    // BUILD STATE
-    // =============================================
 
     String state = "safe";
 
@@ -285,10 +226,6 @@ void loop()
 
     if (disconnected)
         state = "lost";
-
-    // =============================================
-    // JSON
-    // =============================================
 
     String json = "{";
 
@@ -308,22 +245,22 @@ void loop()
     json += String(presenceDistance, 2);
 
     json += ",\"movingAway\":";
-    json += movingAway ? "true" : "false";
+    json += (movingAway ? "true" : "false");
 
     json += ",\"warning\":";
-    json += warning ? "true" : "false";
+    json += (warning ? "true" : "false");
 
     json += ",\"abandoned\":";
-    json += abandoned ? "true" : "false";
+    json += (abandoned ? "true" : "false");
 
     json += ",\"securityAlert\":";
-    json += securityAlert ? "true" : "false";
+    json += (securityAlert ? "true" : "false");
 
     json += ",\"disconnected\":";
-    json += disconnected ? "true" : "false";
+    json += (disconnected ? "true" : "false");
 
     json += ",\"vibration\":";
-    json += vibrationDetected ? "1" : "0";
+    json += (vibrationDetected ? "1" : "0");
 
     json += ",\"state\":\"";
     json += state;
@@ -334,6 +271,6 @@ void loop()
     events.send(
         json.c_str(),
         "state",
-        now
+        millis()
     );
 }
