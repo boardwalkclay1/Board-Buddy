@@ -1,201 +1,273 @@
-// =========================
-// CONFIG
-// =========================
-let rssiHistory = [];
-const maxPoints = 60;
+// ==========================================
+// BOARD BUDDY APP
+// ==========================================
 
-// Default thresholds (feet)
-let thClose = 5;
-let thAround = 12;
-let thFar = 25;
-let thTooFar = 40;
+const source = new EventSource("/events");
 
-// =========================
-// DOM SHORTCUTS
-// =========================
-const tierLabel = document.getElementById("tierLabel");
-const distanceValue = document.getElementById("distanceValue");
-const presenceStatus = document.getElementById("presenceStatus");
-const presenceCount = document.getElementById("presenceCount");
-const presenceDistance = document.getElementById("presenceDistance");
-const vibrationStatus = document.getElementById("vibrationStatus");
+let lastNotification = 0;
+let currentState = "safe";
+let lastEventTime = Date.now();
 
-const thCloseSlider = document.getElementById("thClose");
-const thAroundSlider = document.getElementById("thAround");
-const thFarSlider = document.getElementById("thFar");
-const thTooFarSlider = document.getElementById("thTooFar");
+// ==========================================
+// NOTIFICATION PERMISSION
+// ==========================================
 
-const thCloseVal = document.getElementById("thCloseVal");
-const thAroundVal = document.getElementById("thAroundVal");
-const thFarVal = document.getElementById("thFarVal");
-const thTooFarVal = document.getElementById("thTooFarVal");
+async function requestNotificationPermission() {
 
-const nameInput = document.getElementById("nameInput");
-const objectName = document.getElementById("objectName");
+    if (!("Notification" in window)) {
+        console.log("Notifications not supported");
+        return;
+    }
 
-// =========================
-// LOAD SAVED SETTINGS
-// =========================
-function loadSettings() {
-  const savedName = localStorage.getItem("bb_name");
-  if (savedName) {
-    objectName.textContent = savedName;
-    nameInput.value = savedName;
-  }
-
-  const saved = JSON.parse(localStorage.getItem("bb_thresholds"));
-  if (saved) {
-    thClose = saved.thClose;
-    thAround = saved.thAround;
-    thFar = saved.thFar;
-    thTooFar = saved.thTooFar;
-  }
-
-  thCloseSlider.value = thClose;
-  thAroundSlider.value = thAround;
-  thFarSlider.value = thFar;
-  thTooFarSlider.value = thTooFar;
-
-  thCloseVal.textContent = thClose + " ft";
-  thAroundVal.textContent = thAround + " ft";
-  thFarVal.textContent = thFar + " ft";
-  thTooFarVal.textContent = thTooFar + " ft";
+    if (Notification.permission === "default") {
+        await Notification.requestPermission();
+    }
 }
 
-// =========================
-// SAVE SETTINGS
-// =========================
-document.getElementById("saveName").onclick = () => {
-  const name = nameInput.value.trim();
-  if (name.length > 0) {
-    localStorage.setItem("bb_name", name);
-    objectName.textContent = name;
-  }
-};
+// ==========================================
+// NOTIFY
+// ==========================================
 
-document.getElementById("saveThresholds").onclick = () => {
-  thClose = parseInt(thCloseSlider.value);
-  thAround = parseInt(thAroundSlider.value);
-  thFar = parseInt(thFarSlider.value);
-  thTooFar = parseInt(thTooFarSlider.value);
+function notify(title, body) {
 
-  localStorage.setItem(
-    "bb_thresholds",
-    JSON.stringify({ thClose, thAround, thFar, thTooFar })
-  );
+    if (!("Notification" in window))
+        return;
 
-  thCloseVal.textContent = thClose + " ft";
-  thAroundVal.textContent = thAround + " ft";
-  thFarVal.textContent = thFar + " ft";
-  thTooFarVal.textContent = thTooFar + " ft";
-};
+    if (Notification.permission !== "granted")
+        return;
 
-// =========================
-// RSSI → Distance
-// =========================
-function rssiToFeet(rssi) {
-  // Tuned for BoardBuddy
-  const txPower = -59;
-  const ratio = (txPower - rssi) / 20;
-  return Math.pow(10, ratio) * 3.2;
-}
-
-// =========================
-// TIER UPDATE
-// =========================
-function updateTiers(dist) {
-  const t1 = document.getElementById("tier1");
-  const t2 = document.getElementById("tier2");
-  const t3 = document.getElementById("tier3");
-  const t4 = document.getElementById("tier4");
-
-  t1.classList.remove("active");
-  t2.classList.remove("active");
-  t3.classList.remove("active");
-  t4.classList.remove("active");
-
-  if (dist < thClose) {
-    tierLabel.textContent = "Close";
-    t1.classList.add("active");
-  } else if (dist < thAround) {
-    tierLabel.textContent = "Around";
-    t1.classList.add("active");
-    t2.classList.add("active");
-  } else if (dist < thFar) {
-    tierLabel.textContent = "Getting Far";
-    t1.classList.add("active");
-    t2.classList.add("active");
-    t3.classList.add("active");
-  } else if (dist < thTooFar) {
-    tierLabel.textContent = "Too Far";
-    t1.classList.add("active");
-    t2.classList.add("active");
-    t3.classList.add("active");
-    t4.classList.add("active");
-  } else {
-    tierLabel.textContent = "Out of Range";
-  }
-}
-
-// =========================
-// GRAPH
-// =========================
-function drawGraph() {
-  const canvas = document.getElementById("rssiGraph");
-  const ctx = canvas.getContext("2d");
-
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-  ctx.strokeStyle = "#ff2a2a";
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-
-  rssiHistory.forEach((v, i) => {
-    const x = (i / maxPoints) * canvas.width;
-    const y = canvas.height - (v / 80) * canvas.height;
-    if (i === 0) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
-  });
-
-  ctx.stroke();
-}
-
-// =========================
-// MAIN POLLING LOOP
-// =========================
-function poll() {
-  fetch("/events")
-    .then((r) => r.json())
-    .then((j) => {
-      const dist = rssiToFeet(j.rssi);
-      const distFt = dist.toFixed(1);
-
-      distanceValue.textContent = distFt;
-      updateTiers(dist);
-
-      // Graph
-      rssiHistory.push(dist);
-      if (rssiHistory.length > maxPoints) rssiHistory.shift();
-      drawGraph();
-
-      // Presence
-      presenceCount.textContent = j.presenceCount;
-      presenceDistance.textContent = j.presenceDistance.toFixed(1) + " ft";
-
-      if (j.presenceCount > 0) {
-        presenceStatus.textContent = "Someone nearby";
-      } else {
-        presenceStatus.textContent = "No one nearby";
-      }
-
-      // Vibration
-      vibrationStatus.textContent = j.vibration ? "Active" : "None";
-    })
-    .catch(() => {
-      tierLabel.textContent = "Disconnected";
+    new Notification(title, {
+        body,
+        icon: "/img/icon.png",
+        badge: "/img/icon.png",
+        requireInteraction: true
     });
 }
 
-loadSettings();
-setInterval(poll, 500);
-poll();
+// ==========================================
+// COOLDOWN
+// ==========================================
+
+function canNotify() {
+
+    const now = Date.now();
+
+    if (now - lastNotification < 30000)
+        return false;
+
+    lastNotification = now;
+
+    return true;
+}
+
+// ==========================================
+// VIBRATION
+// ==========================================
+
+function vibrateSafe() {
+
+    if (!navigator.vibrate)
+        return;
+
+    navigator.vibrate([100]);
+}
+
+function vibrateWarning() {
+
+    if (!navigator.vibrate)
+        return;
+
+    navigator.vibrate([
+        500,
+        200,
+        500
+    ]);
+}
+
+function vibrateCritical() {
+
+    if (!navigator.vibrate)
+        return;
+
+    navigator.vibrate([
+        1000,
+        500,
+        1000,
+        500,
+        1000
+    ]);
+}
+
+// ==========================================
+// UI REFERENCES
+// ==========================================
+
+const rssiValue =
+document.getElementById("rssi");
+
+const trendValue =
+document.getElementById("trend");
+
+const stateValue =
+document.getElementById("state");
+
+const peopleValue =
+document.getElementById("presenceCount");
+
+const distanceValue =
+document.getElementById("presenceDistance");
+
+// ==========================================
+// UPDATE UI
+// ==========================================
+
+function updateUI(data) {
+
+    if (rssiValue)
+        rssiValue.textContent = data.rssi;
+
+    if (trendValue)
+        trendValue.textContent = data.trend;
+
+    if (stateValue)
+        stateValue.textContent = data.state;
+
+    if (peopleValue)
+        peopleValue.textContent =
+        data.presenceCount;
+
+    if (distanceValue)
+        distanceValue.textContent =
+        data.presenceDistance + "m";
+}
+
+// ==========================================
+// EVENT HANDLER
+// ==========================================
+
+source.addEventListener("state", (event) => {
+
+    lastEventTime = Date.now();
+
+    const data = JSON.parse(event.data);
+
+    updateUI(data);
+
+    if (data.state === currentState)
+        return;
+
+    currentState = data.state;
+
+    switch (data.state) {
+
+        case "safe":
+
+            break;
+
+        case "walking_away":
+
+            vibrateSafe();
+
+            if (canNotify()) {
+
+                notify(
+                    "BoardBuddy",
+                    "You are moving away from your board."
+                );
+            }
+
+            break;
+
+        case "warning":
+
+            vibrateWarning();
+
+            if (canNotify()) {
+
+                notify(
+                    "BoardBuddy Warning",
+                    "Your board may have been left behind."
+                );
+            }
+
+            break;
+
+        case "abandoned":
+
+            vibrateCritical();
+
+            if (canNotify()) {
+
+                notify(
+                    "BoardBuddy Alert",
+                    "Your board appears abandoned."
+                );
+            }
+
+            break;
+
+        case "security_alert":
+
+            vibrateCritical();
+
+            if (canNotify()) {
+
+                notify(
+                    "BoardBuddy SECURITY",
+                    "Person detected near abandoned board."
+                );
+            }
+
+            break;
+
+        case "lost":
+
+            vibrateCritical();
+
+            if (canNotify()) {
+
+                notify(
+                    "BoardBuddy LOST",
+                    "Connection to board lost."
+                );
+            }
+
+            break;
+    }
+
+});
+
+// ==========================================
+// WATCHDOG
+// ==========================================
+
+setInterval(() => {
+
+    const elapsed =
+    Date.now() - lastEventTime;
+
+    if (elapsed > 5000) {
+
+        if (currentState !== "lost") {
+
+            currentState = "lost";
+
+            vibrateCritical();
+
+            notify(
+                "BoardBuddy",
+                "Board stopped responding."
+            );
+        }
+
+    }
+
+}, 1000);
+
+// ==========================================
+// STARTUP
+// ==========================================
+
+requestNotificationPermission();
+
+console.log("BoardBuddy App Started");
