@@ -2,15 +2,22 @@
 #include <ESPAsyncTCP.h>
 #include <ESPAsyncWebServer.h>
 #include <FS.h>
+#include <math.h>
+#include <stdlib.h>
 
 // =================================================
-// CONFIG
+// CONFIGURATION
 // =================================================
 
 const char* AP_SSID = "BoardBuddy";
 const char* AP_PASSWORD = "boardbuddy";
 
-#define SAMPLE_INTERVAL 500
+#define SAMPLE_INTERVAL 500UL
+#define RSSI_HISTORY_SIZE 7
+#define RSSI_FRESH_TIME 10000UL
+#define DISCONNECT_GRACE_TIME 5000UL
+#define RADAR_TIMEOUT 3000UL
+#define MAX_RADAR_DISTANCE 5.0f
 
 // =================================================
 // SERVER
@@ -20,29 +27,203 @@ AsyncWebServer server(80);
 AsyncEventSource events("/events");
 
 // =================================================
-// STATE
+// TIMING
 // =================================================
 
 unsigned long lastSample = 0;
+unsigned long lastRSSIUpdate = 0;
+unsigned long lastRadarUpdate = 0;
+unsigned long disconnectedSince = 0;
 
-float smoothRSSI = -70.0f;
-float previousRSSI = -70.0f;
+// =================================================
+// OWNER STATE
+// =================================================
+
+bool ownerPaired = false;
+bool ownerConnected = false;
+bool disconnected = false;
+bool armed = false;
+bool telemetryFresh = false;
+
+// =================================================
+// RSSI STATE
+// =================================================
+
+float rawRSSI = -127.0f;
+float smoothRSSI = -127.0f;
+float previousRSSI = -127.0f;
 float trendRSSI = 0.0f;
+float baselineRSSI = -127.0f;
 
+float rssiHistory[RSSI_HISTORY_SIZE];
+
+int rssiHistoryCount = 0;
+int rssiHistoryIndex = 0;
 int trendScore = 0;
 
-bool disconnected = false;
+bool rssiInitialized = false;
+bool baselineReady = false;
+
+// =================================================
+// SECURITY STATE
+// =================================================
+
 bool movingAway = false;
 bool warning = false;
 bool abandoned = false;
 bool vibrationDetected = false;
+bool securityAlert = false;
 
 // =================================================
-// RADAR
+// RADAR STATE
 // =================================================
 
 int presenceCount = 0;
 float presenceDistance = -1.0f;
+
+// =================================================
+// RSSI VALIDATION
+// =================================================
+
+bool validRSSI(float value)
+{
+    return isfinite(value) &&
+           value >= -100.0f &&
+           value <= -15.0f;
+}
+
+// =================================================
+// RESET RSSI
+// =================================================
+
+void resetRSSIHistory()
+{
+    rssiHistoryCount = 0;
+    rssiHistoryIndex = 0;
+
+    trendScore = 0;
+    trendRSSI = 0.0f;
+
+    rssiInitialized = false;
+    baselineReady = false;
+    telemetryFresh = false;
+
+    rawRSSI = -127.0f;
+    smoothRSSI = -127.0f;
+    previousRSSI = -127.0f;
+    baselineRSSI = -127.0f;
+
+    lastRSSIUpdate = 0;
+}
+
+// =================================================
+// MEDIAN FILTER
+// =================================================
+
+float calculateMedian()
+{
+    if (rssiHistoryCount == 0)
+    {
+        return -127.0f;
+    }
+
+    float values[RSSI_HISTORY_SIZE];
+
+    for (int i = 0; i < rssiHistoryCount; i++)
+    {
+        values[i] = rssiHistory[i];
+    }
+
+    for (int i = 0; i < rssiHistoryCount - 1; i++)
+    {
+        for (int j = i + 1; j < rssiHistoryCount; j++)
+        {
+            if (values[j] < values[i])
+            {
+                float temp = values[i];
+                values[i] = values[j];
+                values[j] = temp;
+            }
+        }
+    }
+
+    int middle = rssiHistoryCount / 2;
+
+    if (rssiHistoryCount % 2 == 0)
+    {
+        return (
+            values[middle - 1] +
+            values[middle]
+        ) / 2.0f;
+    }
+
+    return values[middle];
+}
+
+// =================================================
+// UPDATE RSSI
+// =================================================
+
+void updateRSSI(float value)
+{
+    if (!validRSSI(value))
+    {
+        return;
+    }
+
+    rawRSSI = value;
+    lastRSSIUpdate = millis();
+    telemetryFresh = true;
+
+    rssiHistory[rssiHistoryIndex] = value;
+
+    rssiHistoryIndex =
+        (rssiHistoryIndex + 1) % RSSI_HISTORY_SIZE;
+
+    if (rssiHistoryCount < RSSI_HISTORY_SIZE)
+    {
+        rssiHistoryCount++;
+    }
+
+    float median = calculateMedian();
+
+    if (!rssiInitialized)
+    {
+        smoothRSSI = median;
+        previousRSSI = median;
+        rssiInitialized = true;
+        return;
+    }
+
+    const float alpha = 0.25f;
+
+    smoothRSSI =
+        alpha * median +
+        (1.0f - alpha) * smoothRSSI;
+}
+
+// =================================================
+// CALIBRATION
+// =================================================
+
+void calibrateRSSI()
+{
+    if (!rssiInitialized || rssiHistoryCount < 3)
+    {
+        return;
+    }
+
+    baselineRSSI = calculateMedian();
+    baselineReady = true;
+
+    trendScore = 0;
+    trendRSSI = 0.0f;
+    previousRSSI = smoothRSSI;
+}
+
+// =================================================
+// RADAR PARSER
+// =================================================
 
 void parseRadarLine(const String& line)
 {
@@ -50,19 +231,46 @@ void parseRadarLine(const String& line)
     int dIndex = line.indexOf("D:");
 
     if (pIndex < 0 || dIndex < 0)
+    {
         return;
+    }
 
-    int comma = line.indexOf(",");
+    int comma = line.indexOf(",", pIndex);
 
     if (comma < 0)
+    {
         return;
+    }
 
-    presenceCount =
-        line.substring(pIndex + 2, comma).toInt();
+    int count = line.substring(
+        pIndex + 2,
+        comma
+    ).toInt();
 
-    presenceDistance =
-        line.substring(dIndex + 2).toFloat();
+    float distance = line.substring(
+        dIndex + 2
+    ).toFloat();
+
+    if (count < 0 || count > 20)
+    {
+        return;
+    }
+
+    if (!isfinite(distance) ||
+        distance < 0.0f ||
+        distance > 100.0f)
+    {
+        return;
+    }
+
+    presenceCount = count;
+    presenceDistance = distance;
+    lastRadarUpdate = millis();
 }
+
+// =================================================
+// RADAR SERIAL
+// =================================================
 
 void readRadar()
 {
@@ -74,7 +282,7 @@ void readRadar()
 
         if (c == '\n' || c == '\r')
         {
-            if (buffer.length())
+            if (buffer.length() > 0)
             {
                 parseRadarLine(buffer);
                 buffer = "";
@@ -82,31 +290,521 @@ void readRadar()
         }
         else
         {
-            buffer += c;
+            if (buffer.length() < 96)
+            {
+                buffer += c;
+            }
+            else
+            {
+                buffer = "";
+            }
         }
     }
 }
 
 // =================================================
-// RSSI
-// =================================================
-// ESP8266 AP MODE DOES NOT PROVIDE RELIABLE CLIENT
-// RSSI ACROSS ALL CORE VERSIONS.
-//
-// SIMULATE UNTIL BLE OR DIFFERENT METHOD IS USED.
+// JSON UTILITIES
 // =================================================
 
-float getSmoothedRSSI()
+String jsonBool(bool value)
 {
-    if (WiFi.softAPgetStationNum() == 0)
+    return value ? "true" : "false";
+}
+
+String jsonRSSI(float value, bool available)
+{
+    if (!available || !isfinite(value))
     {
-        disconnected = true;
-        return -127.0f;
+        return "null";
     }
 
-    disconnected = false;
+    return String(value, 1);
+}
 
-    return smoothRSSI;
+// =================================================
+// SECURITY STATE
+// =================================================
+
+String getSecurityState()
+{
+    if (!armed)
+    {
+        return "safe";
+    }
+
+    if (securityAlert)
+    {
+        return "security_alert";
+    }
+
+    if (disconnected)
+    {
+        return "lost";
+    }
+
+    if (abandoned)
+    {
+        return "abandoned";
+    }
+
+    if (warning)
+    {
+        return "warning";
+    }
+
+    if (movingAway)
+    {
+        return "walking_away";
+    }
+
+    return "safe";
+}
+
+// =================================================
+// DASHBOARD JSON
+// =================================================
+
+String buildStateJSON()
+{
+    String json;
+    json.reserve(650);
+
+    json = "{";
+
+    json += "\"rssi\":";
+    json += jsonRSSI(smoothRSSI, telemetryFresh);
+
+    json += ",\"trend\":";
+    json += String(trendRSSI, 2);
+
+    json += ",\"trendScore\":";
+    json += String(trendScore);
+
+    json += ",\"presenceCount\":";
+    json += String(presenceCount);
+
+    json += ",\"presenceDistance\":";
+    json += String(presenceDistance, 2);
+
+    json += ",\"movingAway\":";
+    json += jsonBool(movingAway);
+
+    json += ",\"warning\":";
+    json += jsonBool(warning);
+
+    json += ",\"abandoned\":";
+    json += jsonBool(abandoned);
+
+    json += ",\"securityAlert\":";
+    json += jsonBool(securityAlert);
+
+    json += ",\"disconnected\":";
+    json += jsonBool(disconnected);
+
+    json += ",\"vibration\":";
+    json += vibrationDetected ? "1" : "0";
+
+    json += ",\"rawRSSI\":";
+    json += jsonRSSI(rawRSSI, telemetryFresh);
+
+    json += ",\"smoothRSSI\":";
+    json += jsonRSSI(smoothRSSI, telemetryFresh);
+
+    json += ",\"baselineRSSI\":";
+    json += jsonRSSI(baselineRSSI, baselineReady);
+
+    json += ",\"ownerPaired\":";
+    json += jsonBool(ownerPaired);
+
+    json += ",\"ownerConnected\":";
+    json += jsonBool(ownerConnected);
+
+    json += ",\"armed\":";
+    json += jsonBool(armed);
+
+    json += ",\"telemetryFresh\":";
+    json += jsonBool(telemetryFresh);
+
+    json += ",\"baselineReady\":";
+    json += jsonBool(baselineReady);
+
+    json += ",\"sampleCount\":";
+    json += String(rssiHistoryCount);
+
+    json += ",\"state\":\"";
+    json += getSecurityState();
+    json += "\"";
+
+    json += "}";
+
+    return json;
+}
+
+// =================================================
+// PHONE RSSI HANDLER
+// =================================================
+
+void handlePhoneRSSI(AsyncWebServerRequest* request)
+{
+    if (!request->hasParam("rssi", true))
+    {
+        request->send(
+            400,
+            "application/json",
+            "{\"error\":\"Missing RSSI\"}"
+        );
+        return;
+    }
+
+    if (WiFi.softAPgetStationNum() == 0)
+    {
+        request->send(
+            409,
+            "application/json",
+            "{\"error\":\"No WiFi client\"}"
+        );
+        return;
+    }
+
+    String input =
+        request->getParam("rssi", true)->value();
+
+    char* endPointer = nullptr;
+
+    float value =
+        strtof(input.c_str(), &endPointer);
+
+    if (
+        endPointer == input.c_str() ||
+        *endPointer != '\0' ||
+        !validRSSI(value)
+    )
+    {
+        request->send(
+            400,
+            "application/json",
+            "{\"error\":\"Invalid RSSI\"}"
+        );
+        return;
+    }
+
+    if (!ownerPaired)
+    {
+        resetRSSIHistory();
+    }
+
+    ownerPaired = true;
+    ownerConnected = true;
+    armed = true;
+
+    disconnected = false;
+    disconnectedSince = 0;
+
+    updateRSSI(value);
+
+    String response = "{";
+    response += "\"success\":true";
+    response += ",\"rssi\":";
+    response += String(value, 1);
+    response += ",\"smoothRSSI\":";
+    response += String(smoothRSSI, 1);
+    response += "}";
+
+    request->send(
+        200,
+        "application/json",
+        response
+    );
+}
+
+// =================================================
+// CALIBRATION HANDLER
+// =================================================
+
+void handleCalibration(AsyncWebServerRequest* request)
+{
+    if (
+        !telemetryFresh ||
+        millis() - lastRSSIUpdate > RSSI_FRESH_TIME ||
+        rssiHistoryCount < 3
+    )
+    {
+        request->send(
+            409,
+            "application/json",
+            "{\"error\":\"Need at least 3 recent RSSI samples\"}"
+        );
+        return;
+    }
+
+    calibrateRSSI();
+
+    request->send(
+        200,
+        "application/json",
+        "{\"success\":true,\"calibrated\":true}"
+    );
+}
+
+// =================================================
+// ARM HANDLER
+// =================================================
+
+void handleArm(AsyncWebServerRequest* request)
+{
+    if (!ownerPaired)
+    {
+        request->send(
+            409,
+            "application/json",
+            "{\"error\":\"Pair owner first\"}"
+        );
+        return;
+    }
+
+    armed = true;
+
+    request->send(
+        200,
+        "application/json",
+        "{\"armed\":true}"
+    );
+}
+
+// =================================================
+// DISARM HANDLER
+// =================================================
+
+void handleDisarm(AsyncWebServerRequest* request)
+{
+    armed = false;
+
+    movingAway = false;
+    warning = false;
+    abandoned = false;
+    securityAlert = false;
+
+    disconnected = false;
+    disconnectedSince = 0;
+
+    trendScore = 0;
+
+    request->send(
+        200,
+        "application/json",
+        "{\"armed\":false}"
+    );
+}
+
+// =================================================
+// STATE API HANDLER
+// =================================================
+
+void handleState(AsyncWebServerRequest* request)
+{
+    request->send(
+        200,
+        "application/json",
+        buildStateJSON()
+    );
+}
+
+// =================================================
+// LIVE EVENT HANDLER
+// =================================================
+
+void handleEventConnect(AsyncEventSourceClient* client)
+{
+    String json = buildStateJSON();
+
+    client->send(
+        json.c_str(),
+        "state",
+        millis()
+    );
+}
+
+// =================================================
+// REGISTER PHONE API
+// =================================================
+
+void setupPhoneAPI()
+{
+    server.on(
+        "/api/phone/rssi",
+        HTTP_POST,
+        handlePhoneRSSI
+    );
+
+    server.on(
+        "/api/phone/calibrate",
+        HTTP_POST,
+        handleCalibration
+    );
+
+    server.on(
+        "/api/security/arm",
+        HTTP_POST,
+        handleArm
+    );
+
+    server.on(
+        "/api/security/disarm",
+        HTTP_POST,
+        handleDisarm
+    );
+}
+
+// =================================================
+// CONNECTION MONITOR
+// =================================================
+
+void updateConnection()
+{
+    unsigned long now = millis();
+
+    int connectedClients =
+        WiFi.softAPgetStationNum();
+
+    ownerConnected =
+        ownerPaired &&
+        connectedClients > 0;
+
+    if (!ownerPaired || !armed)
+    {
+        disconnected = false;
+        disconnectedSince = 0;
+        return;
+    }
+
+    if (ownerConnected)
+    {
+        disconnected = false;
+        disconnectedSince = 0;
+        return;
+    }
+
+    if (disconnectedSince == 0)
+    {
+        disconnectedSince = now;
+    }
+
+    disconnected =
+        now - disconnectedSince >=
+        DISCONNECT_GRACE_TIME;
+}
+
+// =================================================
+// MOVEMENT ANALYSIS
+// =================================================
+
+void analyzeMovement()
+{
+    unsigned long now = millis();
+
+    telemetryFresh =
+        rssiInitialized &&
+        now - lastRSSIUpdate <= RSSI_FRESH_TIME;
+
+    movingAway = false;
+    warning = false;
+
+    if (!armed || !ownerConnected || !telemetryFresh)
+    {
+        trendRSSI = 0.0f;
+        return;
+    }
+
+    if (rssiHistoryCount < 3)
+    {
+        return;
+    }
+
+    trendRSSI =
+        smoothRSSI - previousRSSI;
+
+    previousRSSI = smoothRSSI;
+
+    if (trendRSSI < -0.5f)
+    {
+        trendScore += 2;
+    }
+    else if (trendRSSI > 0.5f)
+    {
+        trendScore -= 2;
+    }
+    else
+    {
+        trendScore--;
+    }
+
+    trendScore =
+        constrain(trendScore, 0, 25);
+
+    if (trendScore >= 5)
+    {
+        movingAway = true;
+    }
+
+    if (trendScore >= 10)
+    {
+        warning = true;
+    }
+
+    if (baselineReady)
+    {
+        float signalLoss =
+            baselineRSSI - smoothRSSI;
+
+        if (signalLoss >= 8.0f)
+        {
+            movingAway = true;
+        }
+
+        if (signalLoss >= 15.0f)
+        {
+            warning = true;
+        }
+    }
+}
+
+// =================================================
+// SECURITY ANALYSIS
+// =================================================
+
+void analyzeSecurity()
+{
+    unsigned long now = millis();
+
+    if (!armed)
+    {
+        movingAway = false;
+        warning = false;
+        abandoned = false;
+        securityAlert = false;
+        disconnected = false;
+        return;
+    }
+
+    abandoned = disconnected;
+
+    if (
+        lastRadarUpdate == 0 ||
+        now - lastRadarUpdate > RADAR_TIMEOUT
+    )
+    {
+        presenceCount = 0;
+        presenceDistance = -1.0f;
+    }
+
+    bool nearbyPresence =
+        presenceCount > 0 &&
+        presenceDistance > 0.0f &&
+        presenceDistance < MAX_RADAR_DISTANCE;
+
+    securityAlert =
+        abandoned &&
+        (nearbyPresence || vibrationDetected);
 }
 
 // =================================================
@@ -116,17 +814,33 @@ float getSmoothedRSSI()
 void setup()
 {
     Serial.begin(115200);
-
     delay(500);
 
-    SPIFFS.begin();
+    Serial.println();
+    Serial.println("Starting BoardBuddy");
 
+    if (!SPIFFS.begin())
+    {
+        Serial.println("SPIFFS mount failed");
+    }
+
+    WiFi.persistent(false);
     WiFi.mode(WIFI_AP);
 
-    WiFi.softAP(
+    bool apStarted = WiFi.softAP(
         AP_SSID,
-        AP_PASSWORD
+        AP_PASSWORD,
+        1,
+        false,
+        1
     );
+
+    if (!apStarted)
+    {
+        Serial.println("BoardBuddy AP failed");
+    }
+
+    // Dashboard
 
     server.serveStatic(
         "/",
@@ -134,14 +848,34 @@ void setup()
         "/"
     ).setDefaultFile("index.html");
 
+    // Phone API
+
+    setupPhoneAPI();
+
+    // State API
+
+    server.on(
+        "/api/state",
+        HTTP_GET,
+        handleState
+    );
+
+    // Live events
+
+    events.onConnect(handleEventConnect);
+
     server.addHandler(&events);
+
+    // Start server
 
     server.begin();
 
-    Serial.println();
     Serial.println("BoardBuddy Started");
+
     Serial.print("IP: ");
     Serial.println(WiFi.softAPIP());
+
+    Serial.println("Phone RSSI API Ready");
 }
 
 // =================================================
@@ -155,122 +889,21 @@ void loop()
     unsigned long now = millis();
 
     if (now - lastSample < SAMPLE_INTERVAL)
+    {
         return;
+    }
 
     lastSample = now;
 
-    float rssi = getSmoothedRSSI();
+    updateConnection();
+    analyzeMovement();
+    analyzeSecurity();
 
-    trendRSSI = rssi - previousRSSI;
-    previousRSSI = rssi;
-
-    if (trendRSSI < -1.0f)
-    {
-        trendScore++;
-    }
-    else if (trendRSSI > 1.0f)
-    {
-        trendScore--;
-    }
-
-    if (trendScore < 0)
-        trendScore = 0;
-
-    if (trendScore > 25)
-        trendScore = 25;
-
-    movingAway = false;
-    warning = false;
-    abandoned = false;
-
-    if (trendScore >= 4)
-        movingAway = true;
-
-    if (trendScore >= 8)
-        warning = true;
-
-    if (rssi < -83)
-        warning = true;
-
-    if (rssi < -90)
-        abandoned = true;
-
-    if (disconnected)
-        abandoned = true;
-
-    bool securityAlert = false;
-
-    if (
-        abandoned &&
-        presenceCount > 0 &&
-        presenceDistance > 0 &&
-        presenceDistance < 5.0f
-    )
-    {
-        securityAlert = true;
-    }
-
-    String state = "safe";
-
-    if (movingAway)
-        state = "walking_away";
-
-    if (warning)
-        state = "warning";
-
-    if (abandoned)
-        state = "abandoned";
-
-    if (securityAlert)
-        state = "security_alert";
-
-    if (disconnected)
-        state = "lost";
-
-    String json = "{";
-
-    json += "\"rssi\":";
-    json += String(rssi, 1);
-
-    json += ",\"trend\":";
-    json += String(trendRSSI, 1);
-
-    json += ",\"trendScore\":";
-    json += String(trendScore);
-
-    json += ",\"presenceCount\":";
-    json += String(presenceCount);
-
-    json += ",\"presenceDistance\":";
-    json += String(presenceDistance, 2);
-
-    json += ",\"movingAway\":";
-    json += (movingAway ? "true" : "false");
-
-    json += ",\"warning\":";
-    json += (warning ? "true" : "false");
-
-    json += ",\"abandoned\":";
-    json += (abandoned ? "true" : "false");
-
-    json += ",\"securityAlert\":";
-    json += (securityAlert ? "true" : "false");
-
-    json += ",\"disconnected\":";
-    json += (disconnected ? "true" : "false");
-
-    json += ",\"vibration\":";
-    json += (vibrationDetected ? "1" : "0");
-
-    json += ",\"state\":\"";
-    json += state;
-    json += "\"";
-
-    json += "}";
+    String json = buildStateJSON();
 
     events.send(
         json.c_str(),
         "state",
-        millis()
+        now
     );
 }
